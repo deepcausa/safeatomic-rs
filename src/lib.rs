@@ -161,19 +161,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// # Path fields
 ///
-/// `path` always names the destination the caller passed (including the
-/// `write_once_with_parents` case where its argument designates the
-/// parent-directory creation that failed — the errno explains which).
+/// `path` always names the caller's destination — including when
+/// `write_once_with_parents` fails at its `mkdir -p` step (the errno then
+/// explains that it was the parent directory that could not be created).
 /// The exceptions are [`Error::Rename`], whose `from` is the internal
 /// tmp file when the failure happens inside the `write_atomic*` family,
 /// and [`Error::FsyncDir`], whose `dir` is the directory being fsynced.
 #[derive(Debug)]
 pub enum Error {
     /// Creating a file failed. Depending on the operation: the tmp file
-    /// (`write_atomic*` family), the destination itself
-    /// (`write_append_fsync`'s create-or-open step), or the parent
-    /// directory creation (`write_once_with_parents`; `path` still names
-    /// the caller's destination).
+    /// (`write_atomic*` family), the destination itself (`write_once`'s
+    /// direct `O_CREAT | O_EXCL` create, or `write_append_fsync`'s
+    /// create-or-open step), or the parent directory creation
+    /// (`write_once_with_parents`; `path` still names the caller's
+    /// destination).
     CreateTmp {
         path: PathBuf,
         source: std::io::Error,
