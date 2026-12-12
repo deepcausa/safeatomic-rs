@@ -13,7 +13,6 @@
 
 #![cfg(unix)]
 
-use std::error::Error as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -248,35 +247,60 @@ fn preserving_missing_destination_behaves_like_plain() {
     assert_eq!(fs::read(&fresh).unwrap(), b"hi\n");
 }
 
-/// Stale-tmp-proofness: a tmp file left over from a crashed run is NOT
-/// silently truncated and reused (that would leak the stale tmp's mode).
-/// `with_mode` fails loudly and leaves the destination untouched.
+/// Stale-tmp behavior: a tmp file left over from a crashed run is never
+/// truncated, reused, or destroyed — its old mode would leak onto the
+/// destination. The `O_EXCL` create routes around it with the numeric
+/// suffix retry, the requested mode wins, and the stale original is left
+/// untouched for the operator.
 #[test]
-fn with_mode_refuses_to_reuse_stale_tmp() {
+fn with_mode_retries_around_stale_tmp() {
     let s = Scratch::new("stale");
 
     let token = s.path("token");
     write_atomic_with_mode(&token, b"v1\n", 0o600).unwrap();
 
-    fs::write(token.with_extension("tmp"), b"leftover\n").unwrap();
+    let stale = s.path(".token.tmp");
+    fs::write(&stale, b"leftover\n").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o666)).unwrap();
 
-    let err = write_atomic_with_mode(&token, b"v2\n", 0o644)
-        .expect_err("stale tmp must fail the O_EXCL create");
-    assert!(
-        matches!(err, safeatomic_rs::Error::CreateTmp { .. }),
-        "stale tmp must classify as CreateTmp, got {err:?}"
+    write_atomic_with_mode(&token, b"v2\n", 0o644)
+        .expect("stale tmp must force a suffix retry, not a failure");
+
+    assert_eq!(fs::read(&token).unwrap(), b"v2\n", "destination updated");
+    assert_eq!(
+        mode_of(&token),
+        0o644,
+        "requested mode, not the stale tmp's"
     );
-    let io = err
-        .source()
-        .and_then(|e| e.downcast_ref::<std::io::Error>())
-        .expect("io error source");
-    assert_eq!(io.kind(), std::io::ErrorKind::AlreadyExists);
-
-    assert_eq!(fs::read(&token).unwrap(), b"v1\n", "destination untouched");
-    assert_eq!(mode_of(&token), 0o600);
-    assert!(
-        token.with_extension("tmp").exists(),
+    assert_eq!(
+        fs::read(&stale).unwrap(),
+        b"leftover\n",
         "stale tmp is left for the operator, not destroyed"
+    );
+    assert_eq!(mode_of(&stale), 0o666, "stale tmp untouched");
+    assert!(
+        !s.path(".token.tmp.1").exists(),
+        "the suffixed tmp was consumed by the rename"
+    );
+}
+
+/// Plain `write_atomic` uses `O_EXCL` uniformly now: a stale
+/// `.data.bin.tmp` is no longer silently truncated (0.2 did) — the write
+/// succeeds through the suffix retry and the stale content survives.
+#[test]
+fn plain_write_atomic_retries_around_stale_tmp() {
+    let s = Scratch::new("stale-plain");
+
+    let data = s.path("data.bin");
+    let stale = s.path(".data.bin.tmp");
+    fs::write(&stale, b"leftover\n").unwrap();
+
+    write_atomic(&data, b"fresh\n").expect("stale tmp must force a suffix retry");
+    assert_eq!(fs::read(&data).unwrap(), b"fresh\n");
+    assert_eq!(
+        fs::read(&stale).unwrap(),
+        b"leftover\n",
+        "the 0.2 truncate-the-stale-tmp behavior is gone"
     );
 }
 

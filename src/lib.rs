@@ -45,7 +45,7 @@
 //!
 //! ## File modes
 //!
-//! [`write_atomic`] creates the tmp file with `File::create` semantics, so a
+//! [`write_atomic`] creates its tmp file with the default open mode, so a
 //! freshly created file gets mode `0o666 & !umask`, and the rename carries
 //! that mode onto the destination — **even when the destination already
 //! exists**. Overwriting a `0600` secret with the default umask therefore
@@ -56,6 +56,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -191,6 +192,14 @@ impl std::error::Error for Error {
 /// umask-immune) or [`write_atomic_preserving`] (keep the destination's
 /// current mode).
 ///
+/// The tmp file is named `.{file name}.tmp` in the destination's own
+/// directory and created with `O_CREAT | O_EXCL`: a stale tmp left by a
+/// crashed run is never truncated or reused — the create transparently
+/// retries with a numeric suffix (`.{file name}.tmp.1`, `.2`, … up to
+/// `.64`; exhausting them is a `CreateTmp` error). On failure before the
+/// rename the tmp file written by this call is removed best-effort, so a
+/// retry is never blocked. See the crate-level contract.
+///
 /// Failure phases: [`Error::CreateTmp`], [`Error::Write`],
 /// [`Error::FsyncTmp`], [`Error::Rename`], [`Error::FsyncDir`]. See
 /// [`Error`] for the classification contract.
@@ -214,9 +223,10 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
 ///
 /// - the umask cannot shave bits off the requested mode (plain `open(2)`
 ///   modes are always `mode & !umask`);
-/// - a stale tmp file left over from a crashed run is **never** reused
-///   (`O_EXCL` fails loudly instead of truncating it and silently inheriting
-///   its old mode);
+/// - a stale tmp file left over from a crashed run is **never** reused or
+///   truncated (its old mode would leak onto the destination): the `O_EXCL`
+///   create routes around it via the numeric-suffix retry and leaves it
+///   untouched for the operator;
 /// - the tmp file is never momentarily more permissive than requested.
 ///
 /// `mode` is passed to `open(2)`/`fchmod(2)` as given (only the low
@@ -304,64 +314,142 @@ pub fn write_atomic_preserving(path: &Path, content: &[u8]) -> Result<()> {
     write_atomic_impl(path, content, mode)
 }
 
-/// Shared write core: same-dir tmp -> fsync -> rename -> fsync parent dir.
+/// Shared write core: unique same-dir tmp (`O_CREAT | O_EXCL`,
+/// suffix-retried) -> fsync tmp -> rename -> fsync parent dir.
 ///
 /// `mode: Some(m)` selects the umask-immune `O_CREAT | O_EXCL` + `fchmod`
-/// tmp open; `None` keeps the historical `File::create` semantics.
+/// tmp open; `None` creates the tmp with the default open mode
+/// (`0o666 & !umask`). Both go through `O_EXCL`: a stale tmp from a
+/// crashed run is never truncated or reused — the attempt retries with a
+/// numeric suffix instead.
+///
+/// Cleanup contract: on `Write`, `FsyncTmp` or `Rename` failure the tmp
+/// file created by *this* call is removed best-effort; a cleanup failure
+/// is silently tolerated so the **primary error is always what the
+/// caller sees**. Orphan tmps therefore survive hard crashes only, and
+/// never block a retry (the suffix retry routes around them). On
+/// `FsyncDir` failure the tmp was already renamed away: the destination
+/// is visible and the error is re-raised (see the crate-level contract).
 fn write_atomic_impl(path: &Path, content: &[u8], mode: Option<u32>) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut f = open_tmp(&tmp, mode).map_err(|source| Error::CreateTmp {
+    let tmp_base = tmp_name(path).ok_or_else(|| Error::CreateTmp {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name component to build a tmp name from",
+        ),
+    })?;
+    let (tmp, mut f) = create_tmp(&tmp_base, mode).map_err(|source| Error::CreateTmp {
         path: path.to_path_buf(),
         source,
     })?;
-    f.write_all(content).map_err(|source| Error::Write {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    f.sync_all().map_err(|source| Error::FsyncTmp {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    if let Err(source) = f.write_all(content) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Write {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    if let Err(source) = f.sync_all() {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::FsyncTmp {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
     drop(f);
-    fs::rename(&tmp, path).map_err(|source| Error::Rename {
-        from: tmp.clone(),
-        to: path.to_path_buf(),
-        source,
-    })?;
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Rename {
+            from: tmp,
+            to: path.to_path_buf(),
+            source,
+        });
+    }
     if let Some(parent) = path.parent() {
         fsync_dir(parent)?;
     }
     Ok(())
 }
 
-#[cfg(unix)]
-fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
-    match mode {
-        // Historical `fs::write`-like semantics: mode is `0o666 & !umask`
-        // and a pre-existing (possibly stale) tmp file is truncated.
-        None => Ok(File::create(tmp)?),
-        Some(mode) => {
-            // O_EXCL so a stale tmp can never be silently reused (its old
-            // mode would leak onto the destination); `.mode()` alone is
-            // still reduced by the umask, hence the fchmod through the fd.
-            let f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(tmp)?;
-            f.set_permissions(Permissions::from_mode(mode))?;
-            Ok(f)
+/// Base tmp path for `path`: `.{full file name}.tmp` **in the same
+/// directory** as the destination. The full file name is preserved (no
+/// extension replacement), so `a.conf` and `a.txt` never share a tmp
+/// name; same-directory placement makes `EXDEV` impossible by
+/// construction. `None` when `path` has no file name component (e.g. `/`).
+fn tmp_name(path: &Path) -> Option<PathBuf> {
+    let mut name = OsString::from(".");
+    name.push(path.file_name()?);
+    name.push(".tmp");
+    Some(path.parent()?.join(name))
+}
+
+/// Number of numeric-suffix retries when the base tmp name already
+/// exists: `.name.tmp.1`, `.name.tmp.2`, … `.name.tmp.64`.
+const MAX_TMP_ATTEMPTS: u32 = 64;
+
+/// `O_CREAT | O_EXCL` create of the tmp file, retrying `base` with
+/// numeric suffixes (`.1` … `.MAX_TMP_ATTEMPTS`) while the name is taken.
+/// Returns the candidate actually created plus its handle. A stale base
+/// tmp is never opened, truncated, or removed — it is routed around and
+/// left for the operator. Non-`AlreadyExists` failures return immediately.
+fn create_tmp(base: &Path, mode: Option<u32>) -> std::io::Result<(PathBuf, File)> {
+    let mut exhausted_err = None;
+    for attempt in 0..=MAX_TMP_ATTEMPTS {
+        let candidate = if attempt == 0 {
+            base.to_path_buf()
+        } else {
+            let mut suffixed = base.as_os_str().to_os_string();
+            suffixed.push(format!(".{attempt}"));
+            PathBuf::from(suffixed)
+        };
+        match open_tmp_exclusive(&candidate, mode) {
+            Ok(f) => return Ok((candidate, f)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                exhausted_err = Some(err)
+            }
+            Err(err) => return Err(err),
         }
     }
+    Err(exhausted_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "all tmp names exhausted")
+    }))
+}
+
+#[cfg(unix)]
+fn open_tmp_exclusive(candidate: &Path, mode: Option<u32>) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(mode) = mode {
+        opts.mode(mode);
+    }
+    let f = opts.open(candidate)?;
+    if let Some(mode) = mode {
+        // `.mode()` alone is still reduced by the umask, hence the fchmod
+        // through the same fd — before any bytes are written, so the tmp
+        // file is never momentarily more permissive than requested.
+        if let Err(err) = f.set_permissions(Permissions::from_mode(mode)) {
+            drop(f);
+            // The file was created by this call under O_EXCL, so removing
+            // it here cannot touch a stale tmp.
+            let _ = fs::remove_file(candidate);
+            return Err(err);
+        }
+    }
+    Ok(f)
 }
 
 #[cfg(not(unix))]
-fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
+fn open_tmp_exclusive(candidate: &Path, mode: Option<u32>) -> std::io::Result<File> {
     debug_assert!(
         mode.is_none(),
         "mode-aware variants are unix-only; this path is unreachable there"
     );
-    Ok(File::create(tmp)?)
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
 }
 
 /// Create a file with `O_CREAT | O_EXCL` and write content — create or
