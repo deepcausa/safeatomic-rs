@@ -74,7 +74,7 @@ examples/atomic_write.rs      # runnable demo
 .github/workflows/ci.yml      # rust matrix (stable + MSRV) + dry-run + release
 Cargo.toml                    # single-crate flat
 CHANGELOG.md                  # notable changes per release
-LICENSE LICENSE-MIT LICENSE-APACHE  # dual-license
+LICENSE-APACHE LICENSE-MIT  # dual-license (bare LICENSE summary removed: confused GitHub's detector)
 README.md                     # user-facing intro + API tour
 AGENTS.md                     # this file
 ```
