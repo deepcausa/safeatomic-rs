@@ -123,10 +123,10 @@ fn enospc_classifies_as_write_preserves_destination_and_cleans_tmp() {
         .source()
         .and_then(|e| e.downcast_ref::<std::io::Error>())
         .expect("io error source");
-    assert_eq!(
-        io.raw_os_error(),
-        Some(28),
-        "source errno must be ENOSPC (28 on Linux), got kind {:?}",
+    assert!(
+        matches!(io.raw_os_error(), Some(28) | Some(122)),
+        "source errno must be ENOSPC (28) or, on a quota-limited tmpfs, \
+         EDQUOT (122); got kind {:?}",
         io.kind()
     );
 
