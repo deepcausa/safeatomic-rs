@@ -10,4 +10,7 @@ homepage = "https://github.com/deepcausa/safeatomic-rs"
 readme = "README.md"
 
 [dependencies]
+
+[dev-dependencies]
 anyhow = "1"
+tempfile = "3"

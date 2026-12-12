@@ -26,7 +26,8 @@
 //!
 //! ## Dependencies
 //!
-//! `std` + `anyhow`. No async runtime. No domain crates.
+//! `std` only. No async runtime. No domain crates. (`anyhow` and
+//! `tempfile` exist as dev-dependencies only, for examples and tests.)
 //!
 //! ## Functions
 //!
@@ -56,12 +57,127 @@
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-/// Write content atomically: write to `.tmp`, fsync, rename, fsync parent dir.
+/// Crate result alias: every public fallible function returns this.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Typed crate error: the variant names the **phase that failed**, the
+/// carried `io::Error` says **why**.
+///
+/// # Classification contract
+///
+/// - The variant is the phase — which documented step of the operation
+///   failed. It is decided at the call site, never inferred from the
+///   errno.
+/// - The `source` is the raw [`std::io::Error`], preserved untouched.
+///   Classify the cause through `source.raw_os_error()` (the errno on
+///   unix) or `source.kind()`. For example a full filesystem under
+///   [`Error::Write`] shows `source.raw_os_error() == Some(28)`
+///   (`ENOSPC` on Linux).
+/// - `EXDEV` (a rename crossing filesystems) surfaces as
+///   [`Error::Rename`] with `source.raw_os_error() == Some(18)` on
+///   Linux, macOS and the BSDs. `std::io::ErrorKind::CrossesDevices`
+///   is deliberately **not** used: it is stable only since Rust 1.85,
+///   above this crate's 1.75 MSRV.
+///
+/// # Path fields
+///
+/// `path` always names the destination the caller passed (including the
+/// `write_once_with_parents` case where its argument designates the
+/// parent-directory creation that failed — the errno explains which).
+/// The exceptions are [`Error::Rename`], whose `from` is the internal
+/// tmp file when the failure happens inside the `write_atomic*` family,
+/// and [`Error::FsyncDir`], whose `dir` is the directory being fsynced.
+#[derive(Debug)]
+pub enum Error {
+    /// Creating a file failed. Depending on the operation: the tmp file
+    /// (`write_atomic*` family), the destination itself
+    /// (`write_append_fsync`'s create-or-open step), or the parent
+    /// directory creation (`write_once_with_parents`; `path` still names
+    /// the caller's destination).
+    CreateTmp {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// `write_all` of the content failed (onto the tmp file in the
+    /// `write_atomic*` family, onto the destination elsewhere).
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// `fsync` (`sync_all`) of the written file failed: the tmp file in
+    /// the `write_atomic*` family, the destination elsewhere.
+    FsyncTmp {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// `rename` failed. In the `write_atomic*` family, `from` is the
+    /// tmp file; in [`rename_atomic`], `from` is the caller's source.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        source: std::io::Error,
+    },
+    /// `fsync` of a directory failed — in `write_atomic*` this is the
+    /// only phase where the destination was **already replaced** when
+    /// the error is raised (crash-durability of the rename is then not
+    /// confirmed).
+    FsyncDir {
+        dir: PathBuf,
+        source: std::io::Error,
+    },
+    /// `stat`/`metadata` of the destination failed
+    /// (`write_atomic_preserving` reading the current mode).
+    Stat {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::CreateTmp { path, source } => {
+                write!(f, "create failed for {path:?}: {source}")
+            }
+            Error::Write { path, source } => {
+                write!(f, "write failed for {path:?}: {source}")
+            }
+            Error::FsyncTmp { path, source } => {
+                write!(f, "fsync of the written file failed for {path:?}: {source}")
+            }
+            Error::Rename { from, to, source } => {
+                write!(f, "rename failed from {from:?} to {to:?}: {source}")
+            }
+            Error::FsyncDir { dir, source } => {
+                write!(f, "directory fsync failed for {dir:?}: {source}")
+            }
+            Error::Stat { path, source } => {
+                write!(f, "stat failed for {path:?}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::CreateTmp { source, .. }
+            | Error::Write { source, .. }
+            | Error::FsyncTmp { source, .. }
+            | Error::Rename { source, .. }
+            | Error::FsyncDir { source, .. }
+            | Error::Stat { source, .. } => Some(source),
+        }
+    }
+}
+
+/// Write content atomically: write to a tmp file, fsync, rename, fsync
+/// parent dir.
 ///
 /// Content-wise this is a drop-in replacement for `fs::write` — except that
 /// it also survives crashes. **File modes are a different story:** the
@@ -73,7 +189,20 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 /// If that is not what you want, use [`write_atomic_with_mode`] (exact mode,
 /// umask-immune) or [`write_atomic_preserving`] (keep the destination's
 /// current mode).
-pub fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+///
+/// Failure phases: [`Error::CreateTmp`], [`Error::Write`],
+/// [`Error::FsyncTmp`], [`Error::Rename`], [`Error::FsyncDir`]. See
+/// [`Error`] for the classification contract.
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// let path = dir.path().join("app.conf");
+/// safeatomic_rs::write_atomic(&path, b"key = value\n")?;
+/// assert_eq!(std::fs::read(&path).unwrap(), b"key = value\n");
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     write_atomic_impl(path, content, None)
 }
 
@@ -97,8 +226,29 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
 /// Note: like [`write_atomic`], this replaces the destination atomically, so
 /// an existing destination's mode is overridden — here, by the mode you
 /// requested on purpose.
+///
+/// Failure phases: as [`write_atomic`] ([`Error::CreateTmp`],
+/// [`Error::Write`], [`Error::FsyncTmp`], [`Error::Rename`],
+/// [`Error::FsyncDir`]).
+///
+/// ```
+/// # #[cfg(unix)]
+/// # fn main() -> Result<(), safeatomic_rs::Error> {
+/// use std::os::unix::fs::PermissionsExt;
+/// # use tempfile::TempDir;
+///
+/// let dir = TempDir::new().unwrap();
+/// let key = dir.path().join("secret.key");
+/// safeatomic_rs::write_atomic_with_mode(&key, b"tok\n", 0o600)?;
+/// let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o7777;
+/// assert_eq!(mode, 0o600);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(unix))]
+/// # fn main() {}
+/// ```
 #[cfg(unix)]
-pub fn write_atomic_with_mode(path: &Path, content: &[u8], mode: u32) -> anyhow::Result<()> {
+pub fn write_atomic_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     write_atomic_impl(path, content, Some(mode))
 }
 
@@ -116,12 +266,39 @@ pub fn write_atomic_with_mode(path: &Path, content: &[u8], mode: u32) -> anyhow:
 /// single-call primitive, not a transaction. The mode is read through
 /// `metadata` (symlinks followed), while the rename replaces whatever sits at
 /// `path`.
+///
+/// Failure phases: as [`write_atomic`], plus [`Error::Stat`] when reading
+/// the current mode fails (an absent destination is *not* an error — it
+/// simply behaves like [`write_atomic`]).
+///
+/// ```
+/// # #[cfg(unix)]
+/// # fn main() -> Result<(), safeatomic_rs::Error> {
+/// use std::os::unix::fs::PermissionsExt;
+/// # use tempfile::TempDir;
+///
+/// let dir = TempDir::new().unwrap();
+/// let key = dir.path().join("id_ed25519");
+/// safeatomic_rs::write_atomic_with_mode(&key, b"old\n", 0o600)?;
+/// safeatomic_rs::write_atomic_preserving(&key, b"new\n")?;
+/// let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o7777;
+/// assert_eq!(mode, 0o600, "the 0600 survived the swap");
+/// # Ok(())
+/// # }
+/// # #[cfg(not(unix))]
+/// # fn main() {}
+/// ```
 #[cfg(unix)]
-pub fn write_atomic_preserving(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+pub fn write_atomic_preserving(path: &Path, content: &[u8]) -> Result<()> {
     let mode = match fs::metadata(path) {
         Ok(md) => Some(md.permissions().mode() & 0o7777),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+        Err(source) => {
+            return Err(Error::Stat {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
     };
     write_atomic_impl(path, content, mode)
 }
@@ -130,13 +307,26 @@ pub fn write_atomic_preserving(path: &Path, content: &[u8]) -> anyhow::Result<()
 ///
 /// `mode: Some(m)` selects the umask-immune `O_CREAT | O_EXCL` + `fchmod`
 /// tmp open; `None` keeps the historical `File::create` semantics.
-fn write_atomic_impl(path: &Path, content: &[u8], mode: Option<u32>) -> anyhow::Result<()> {
+fn write_atomic_impl(path: &Path, content: &[u8], mode: Option<u32>) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut f = open_tmp(&tmp, mode)?;
-    f.write_all(content)?;
-    f.sync_all()?;
+    let mut f = open_tmp(&tmp, mode).map_err(|source| Error::CreateTmp {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    f.write_all(content).map_err(|source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    f.sync_all().map_err(|source| Error::FsyncTmp {
+        path: path.to_path_buf(),
+        source,
+    })?;
     drop(f);
-    fs::rename(&tmp, path)?;
+    fs::rename(&tmp, path).map_err(|source| Error::Rename {
+        from: tmp.clone(),
+        to: path.to_path_buf(),
+        source,
+    })?;
     if let Some(parent) = path.parent() {
         fsync_dir(parent)?;
     }
@@ -144,7 +334,7 @@ fn write_atomic_impl(path: &Path, content: &[u8], mode: Option<u32>) -> anyhow::
 }
 
 #[cfg(unix)]
-fn open_tmp(tmp: &Path, mode: Option<u32>) -> anyhow::Result<File> {
+fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
     match mode {
         // Historical `fs::write`-like semantics: mode is `0o666 & !umask`
         // and a pre-existing (possibly stale) tmp file is truncated.
@@ -165,7 +355,7 @@ fn open_tmp(tmp: &Path, mode: Option<u32>) -> anyhow::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_tmp(tmp: &Path, mode: Option<u32>) -> anyhow::Result<File> {
+fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
     debug_assert!(
         mode.is_none(),
         "mode-aware variants are unix-only; this path is unreachable there"
@@ -176,12 +366,25 @@ fn open_tmp(tmp: &Path, mode: Option<u32>) -> anyhow::Result<File> {
 /// Write content atomically ONLY if file does not exist (write-once).
 ///
 /// Returns `Ok(true)` if written, `Ok(false)` if file already exists.
-pub fn write_once(path: &Path, content: &[u8]) -> anyhow::Result<bool> {
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// let path = dir.path().join("first-use.lock");
+/// assert!(safeatomic_rs::write_once(&path, b"v1\n")?);
+/// assert!(!safeatomic_rs::write_once(&path, b"v2\n")?);
+/// assert_eq!(std::fs::read(&path).unwrap(), b"v1\n");
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn write_once(path: &Path, content: &[u8]) -> Result<bool> {
     if path.exists() {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|source| Error::CreateTmp {
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
     write_atomic(path, content)?;
     Ok(true)
@@ -193,19 +396,61 @@ pub fn write_once(path: &Path, content: &[u8]) -> anyhow::Result<bool> {
 /// **not** provide record framing, checksums, recovery, or transactional
 /// semantics. For framed append-only logs use a higher-level layer such as
 /// `datawal-core`.
-pub fn write_append_fsync(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    let mut f = fs::OpenOptions::new()
+///
+/// Failure phases: [`Error::CreateTmp`] (create-or-open of the destination),
+/// [`Error::Write`], [`Error::FsyncTmp`].
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// let log = dir.path().join("events.log");
+/// safeatomic_rs::write_append_fsync(&log, b"line 1\n")?;
+/// safeatomic_rs::write_append_fsync(&log, b"line 2\n")?;
+/// assert_eq!(std::fs::read(&log).unwrap(), b"line 1\nline 2\n");
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn write_append_fsync(path: &Path, content: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    f.write_all(content)?;
-    f.sync_all()?;
+        .open(path)
+        .map_err(|source| Error::CreateTmp {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    f.write_all(content).map_err(|source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    f.sync_all().map_err(|source| Error::FsyncTmp {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok(())
 }
 
 /// Atomic rename: rename then fsync the destination parent directory.
-pub fn rename_atomic(from: &Path, to: &Path) -> anyhow::Result<()> {
-    fs::rename(from, to)?;
+///
+/// Failure phases: [`Error::Rename`] (with the caller's `from`/`to`),
+/// [`Error::FsyncDir`].
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// let src = dir.path().join("draft");
+/// let dst = dir.path().join("release");
+/// std::fs::write(&src, b"final\n").unwrap();
+/// safeatomic_rs::rename_atomic(&src, &dst)?;
+/// assert!(!src.exists() && dst.exists());
+/// assert_eq!(std::fs::read(&dst).unwrap(), b"final\n");
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn rename_atomic(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).map_err(|source| Error::Rename {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        source,
+    })?;
     if let Some(parent) = to.parent() {
         fsync_dir(parent)?;
     }
@@ -213,19 +458,51 @@ pub fn rename_atomic(from: &Path, to: &Path) -> anyhow::Result<()> {
 }
 
 /// fsync a directory inode (POSIX).
-pub fn fsync_dir(dir: &Path) -> anyhow::Result<()> {
-    let f = File::open(dir)?;
+///
+/// Failure phase: [`Error::FsyncDir`] (open of the directory counts as part
+/// of the same phase).
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// safeatomic_rs::fsync_dir(dir.path())?;
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn fsync_dir(dir: &Path) -> Result<()> {
+    let f = File::open(dir).map_err(|source| Error::FsyncDir {
+        dir: dir.to_path_buf(),
+        source,
+    })?;
     #[cfg(unix)]
-    f.sync_all()?;
+    f.sync_all().map_err(|source| Error::FsyncDir {
+        dir: dir.to_path_buf(),
+        source,
+    })?;
     #[cfg(not(unix))]
     let _ = f;
     Ok(())
 }
 
 /// Create parent directories if needed, then [`write_once`].
-pub fn write_once_with_parents(path: &Path, content: &[u8]) -> anyhow::Result<bool> {
+///
+/// Failure phases: [`Error::CreateTmp`] (the `mkdir -p` step; `path` names
+/// the caller's destination), then whatever [`write_once`] can report.
+///
+/// ```
+/// # use tempfile::TempDir;
+/// let dir = TempDir::new().unwrap();
+/// let deep = dir.path().join("nested/dir/state.bin");
+/// assert!(safeatomic_rs::write_once_with_parents(&deep, b"deep\n")?);
+/// assert!(!safeatomic_rs::write_once_with_parents(&deep, b"again\n")?);
+/// assert_eq!(std::fs::read(&deep).unwrap(), b"deep\n");
+/// # Ok::<(), safeatomic_rs::Error>(())
+/// ```
+pub fn write_once_with_parents(path: &Path, content: &[u8]) -> Result<bool> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|source| Error::CreateTmp {
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
     write_once(path, content)
 }

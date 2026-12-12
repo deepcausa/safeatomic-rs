@@ -13,6 +13,7 @@
 
 #![cfg(unix)]
 
+use std::error::Error as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -261,12 +262,15 @@ fn with_mode_refuses_to_reuse_stale_tmp() {
 
     let err = write_atomic_with_mode(&token, b"v2\n", 0o644)
         .expect_err("stale tmp must fail the O_EXCL create");
-    assert_eq!(
-        err.downcast_ref::<std::io::Error>()
-            .expect("io error")
-            .kind(),
-        std::io::ErrorKind::AlreadyExists
+    assert!(
+        matches!(err, safeatomic_rs::Error::CreateTmp { .. }),
+        "stale tmp must classify as CreateTmp, got {err:?}"
     );
+    let io = err
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .expect("io error source");
+    assert_eq!(io.kind(), std::io::ErrorKind::AlreadyExists);
 
     assert_eq!(fs::read(&token).unwrap(), b"v1\n", "destination untouched");
     assert_eq!(mode_of(&token), 0o600);
