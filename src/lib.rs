@@ -24,6 +24,14 @@
 //!   crate; today this crate is lock-free.
 //! - **Not** a network/object store. Local POSIX assumptions only.
 //!
+//! ## Supported targets
+//!
+//! Linux and macOS. The unix code paths are generic POSIX, so other
+//! Unix-likes are expected to work, but they are neither tested nor
+//! supported. Non-Unix platforms get a reduced, best-effort build (no
+//! mode-aware variants, directory fsync is a no-op) and no durability
+//! promises beyond what the platform itself provides.
+//!
 //! ## Dependencies
 //!
 //! `std` only. No async runtime. No domain crates. (`anyhow` and
@@ -42,6 +50,71 @@
 //! - [`rename_atomic`]           rename + fsync parent dir
 //! - [`fsync_dir`]               fsync a directory inode
 //! - [`write_once_with_parents`] `mkdir -p` then [`write_once`]
+//!
+//! ## The `write_atomic` contract
+//!
+//! ### Durability order
+//!
+//! Every `write_atomic*` variant performs, always, with no opt-out:
+//!
+//! 1. write the tmp file (unique name in the destination's own directory),
+//! 2. `fsync` the tmp file,
+//! 3. `rename` the tmp file onto the destination,
+//! 4. `fsync` the destination's parent directory.
+//!
+//! After a successful `write_atomic*` call, callers never need to fsync
+//! the directory themselves.
+//!
+//! ### What each phase failure leaves behind
+//!
+//! | Failing step | `Error` variant | Destination | Tmp file |
+//! |---|---|---|---|
+//! | tmp create (`write_atomic*` family) | [`Error::CreateTmp`] | untouched | — (nothing was created) |
+//! | `stat` of the destination (`write_atomic_preserving`) | [`Error::Stat`] | untouched | — (stat runs first) |
+//! | `write_all` — e.g. `ENOSPC` | [`Error::Write`] | untouched, old bytes intact | removed (best-effort) |
+//! | tmp `fsync` | [`Error::FsyncTmp`] | untouched | removed (best-effort) |
+//! | `rename` — e.g. `EXDEV` | [`Error::Rename`] | untouched | removed (best-effort) |
+//! | parent-dir `fsync` | [`Error::FsyncDir`] | **replaced and visible** | already renamed away |
+//!
+//! The ENOSPC row is the load-bearing example: on a full filesystem the
+//! content write fails, the destination keeps its old bytes (the rename
+//! never ran), the half-written tmp file is removed, and the error arrives
+//! classified — [`Error::Write`] with
+//! `source().raw_os_error() == Some(28)` on Linux.
+//!
+//! Tmp removal on failure is **best-effort**: if `remove_file` itself
+//! fails, that is silently tolerated, because the primary error must
+//! always be what the caller sees. Orphan tmp files therefore originate
+//! only from hard crashes — and never block a retry, because the suffix
+//! retry routes around names that already exist.
+//!
+//! The one exception to "destination untouched on error": when the
+//! parent-directory fsync fails, the rename has already succeeded — the
+//! new content **is** visible at the destination, but the crash-durability
+//! of the rename is **not** confirmed. The error is re-raised so the
+//! caller can decide what that trade means for it.
+//!
+//! ### What `write_atomic_preserving` preserves
+//!
+//! Exactly the permission bits (`mode & 0o7777`). **Not** the owner or
+//! group, **not** extended attributes, **not** the mtime. The mode is
+//! read with `metadata`, which **follows symlinks**. A missing destination
+//! is not an error: the call behaves like plain [`write_atomic`] (fresh
+//! file at `0o666 & !umask`).
+//!
+//! ### Same-directory tmp is a contract
+//!
+//! The tmp file always lives in the destination's own directory, so
+//! `rename(2)` never crosses a filesystem mount: `EXDEV` is avoided by
+//! construction. If one is ever observed anyway (e.g. the mount table
+//! changed mid-flight), it surfaces as [`Error::Rename`] with
+//! `source().raw_os_error() == Some(18)` on Linux, macOS and the BSDs —
+//! `std::io::ErrorKind::CrossesDevices` is deliberately not used, as it
+//! is stable only since Rust 1.85, above this crate's 1.75 MSRV.
+//!
+//! See [`Error`] for the general classification contract: the variant
+//! names the phase that failed; the errno classifies *why*, via
+//! `source().raw_os_error()` or `source().kind()`.
 //!
 //! ## File modes
 //!
