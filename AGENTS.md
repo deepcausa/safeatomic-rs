@@ -74,6 +74,7 @@ tests/write_modes.rs          # file-mode semantics (umask, preserving, stale tm
 examples/atomic_write.rs      # runnable demo
 .github/workflows/ci.yml      # rust matrix (stable + MSRV) + dry-run + release
 Cargo.toml                    # single-crate flat
+CHANGELOG.md                  # notable changes per release
 LICENSE LICENSE-MIT LICENSE-APACHE  # dual-license
 README.md                     # user-facing intro + API tour
 AGENTS.md                     # this file
