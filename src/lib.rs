@@ -36,7 +36,8 @@
 //!   mode, immune to the umask (unix)
 //! - [`write_atomic_preserving`] as `write_atomic` but reuses the existing
 //!   destination's mode when there is one (unix)
-//! - [`write_once`]              same as `write_atomic` but only if absent
+//! - [`write_once`]              `O_CREAT | O_EXCL` create-or-refuse (in
+//!   place — not crash-atomic; see its docs)
 //! - [`write_append_fsync`]      `OpenOptions` create+append + fsync (raw)
 //! - [`rename_atomic`]           rename + fsync parent dir
 //! - [`fsync_dir`]               fsync a directory inode
@@ -363,9 +364,33 @@ fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
     Ok(File::create(tmp)?)
 }
 
-/// Write content atomically ONLY if file does not exist (write-once).
+/// Create a file with `O_CREAT | O_EXCL` and write content — create or
+/// refuse, never overwrite.
 ///
-/// Returns `Ok(true)` if written, `Ok(false)` if file already exists.
+/// Returns `Ok(true)` if this call created the file and wrote the content,
+/// `Ok(false)` if `path` already existed: an existing file is never opened,
+/// truncated, or touched at all (the `O_CREAT | O_EXCL` create fails before
+/// any `write(2)` happens). The race is closed by the kernel — concurrent
+/// `write_once` calls have exactly one winner.
+///
+/// The content is fsynced (`sync_all` on the new fd) before returning.
+/// The parent directory is **not** fsynced here.
+///
+/// **This is not crash-atomic.** The destination is written directly —
+/// there is no tmp file and no rename — so a crash mid-write can leave a
+/// **partial file** at `path`, and because the name then exists, later
+/// `write_once` calls will report it as already-created. Callers that need
+/// crash-atomic create-or-fail semantics must compose [`write_atomic`]
+/// with their own marker semantics.
+///
+/// **No implicit parent-directory creation**: a missing parent is an
+/// [`Error::CreateTmp`] error (the `io::Error` source carries `ENOENT`)
+/// and creates no directories as a side effect. Use
+/// [`write_once_with_parents`] for the `mkdir -p` behavior.
+///
+/// Failure phases: [`Error::CreateTmp`] (any create failure other than
+/// `AlreadyExists`; `path` is the destination itself — there is no tmp
+/// file here), [`Error::Write`], [`Error::FsyncTmp`].
 ///
 /// ```
 /// # use tempfile::TempDir;
@@ -377,16 +402,24 @@ fn open_tmp(tmp: &Path, mode: Option<u32>) -> std::io::Result<File> {
 /// # Ok::<(), safeatomic_rs::Error>(())
 /// ```
 pub fn write_once(path: &Path, content: &[u8]) -> Result<bool> {
-    if path.exists() {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| Error::CreateTmp {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
-    write_atomic(path, content)?;
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => f,
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(source) => {
+            return Err(Error::CreateTmp {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+    };
+    f.write_all(content).map_err(|source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    f.sync_all().map_err(|source| Error::FsyncTmp {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok(true)
 }
 
