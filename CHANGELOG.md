@@ -4,9 +4,11 @@ All notable changes to the `safeatomic-rs` crate are documented in
 this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the crate follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-12
 
-Planned for 0.3.0 — the approved scope, tracked in issues #6–#9.
+Breaking release: the typed-error switch, the `write_once` fix, and
+the tmp lifecycle change all alter public behavior. Tracked in issues
+#6–#9.
 
 ### Changed
 
@@ -34,7 +36,9 @@ Planned for 0.3.0 — the approved scope, tracked in issues #6–#9.
 - Contract documentation (#9): durability order (tmp → fsync → rename
   → parent dir fsync, always), per-phase failure table including
   ENOSPC, `write_atomic_preserving` scope (permission bits only), and
-  the same-directory tmp requirement.
+  the same-directory tmp requirement — plus the supported-targets
+  declaration (Linux, macOS) and runnable doctests on all eight
+  public functions.
 
 ## [0.2.0] — 2026-09-22
 
@@ -63,6 +67,7 @@ Planned for 0.3.0 — the approved scope, tracked in issues #6–#9.
 - Dual-licensed MIT OR Apache-2.0; MSRV Rust 1.75; CI with stable +
   MSRV matrix and a tag-gated `cargo publish` release job.
 
-[Unreleased]: https://github.com/deepcausa/safeatomic-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/deepcausa/safeatomic-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/deepcausa/safeatomic-rs/releases/tag/v0.3.0
 [0.2.0]: https://github.com/deepcausa/safeatomic-rs/releases/tag/v0.2.0
 [0.1.0]: https://github.com/deepcausa/safeatomic-rs/releases/tag/v0.1.0
