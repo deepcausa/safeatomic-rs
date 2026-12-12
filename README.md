@@ -34,6 +34,12 @@ use safeatomic_rs::{
 - `rename_atomic(src, dst)` — rename + fsync parent
 - `fsync_dir(path)` — fsync a directory inode
 
+Every failure surfaces as a typed phase error (`CreateTmp` / `Write` /
+`FsyncTmp` / `Rename` / `FsyncDir` / `Stat`) with the original
+`io::Error` preserved as `source` — see the crate docs for the full
+failure contract, the durability order, and the per-phase on-disk
+guarantees.
+
 ## File modes
 
 `write_atomic` is drop-in-compatible with `fs::write` for **content**, but

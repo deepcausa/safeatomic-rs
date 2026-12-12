@@ -39,7 +39,9 @@ note in `dev/decisions.md` (private).
    out of scope; callers compose with `write_atomic` instead.
 4. **Public surface is eight free functions, all in `lib.rs`.** No
    builder types, no trait objects, no async. Each function does one
-   thing and returns `anyhow::Result<...>`. Growth happens via new
+   thing and returns `Result<...>` with the crate's typed `Error` (a
+   phase enum carrying the original `io::Error` as `source`; see the
+   crate docs' failure contract). Growth happens via new
    crates in the family, not by enlarging this one. The two
    mode-aware variants (`write_atomic_with_mode`,
    `write_atomic_preserving`) are unix-gated free functions in the
@@ -54,10 +56,7 @@ The crate prefers **failing loudly** over silent best-effort:
 - Parent directory missing in `write_atomic` / `rename_atomic`?
   `Err` from the underlying `File::create` / `fs::rename`,
   propagated. Use `write_once_with_parents` if you want
-  `mkdir -p` behavior explicitly. (Note: `write_once` itself
-  currently does `create_dir_all(parent)` before delegating to
-  `write_atomic`; that behaviour is a known wart, see
-  `dev/decisions.md`.)
+  `mkdir -p` behavior explicitly.
 - Cross-device rename? `Err` from `fs::rename` (`EXDEV`); we
   propagate verbatim. No silent copy fallback.
 - fsync on the parent fails? Re-raise. The file is visible but
@@ -69,7 +68,7 @@ The crate prefers **failing loudly** over silent best-effort:
 ## Layout
 
 ```
-src/lib.rs                    # eight pub fn, ~230 LOC of source
+src/lib.rs                    # eight pub fn, ~700 LOC of source
 tests/write_modes.rs          # file-mode semantics (umask, preserving, stale tmp)
 examples/atomic_write.rs      # runnable demo
 .github/workflows/ci.yml      # rust matrix (stable + MSRV) + dry-run + release
