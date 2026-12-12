@@ -79,8 +79,10 @@
 //! The ENOSPC row is the load-bearing example: on a full filesystem the
 //! content write fails, the destination keeps its old bytes (the rename
 //! never ran), the half-written tmp file is removed, and the error arrives
-//! classified — [`Error::Write`] with
-//! `source().raw_os_error() == Some(28)` on Linux.
+//! classified — [`Error::Write`] with `source().raw_os_error() == Some(28)`
+//! (`ENOSPC`) on Linux. Quota-limited tmpfs mounts report the same
+//! out-of-space condition as `EDQUOT` (`Some(122)`) instead; both are
+//! `Write`-phase failures with identical on-disk guarantees.
 //!
 //! Tmp removal on failure is **best-effort**: if `remove_file` itself
 //! fails, that is silently tolerated, because the primary error must
