@@ -17,17 +17,54 @@ similar files **safely** on a local POSIX/Linux filesystem.
 
 ```rust
 use safeatomic_rs::{
-    write_atomic, write_once, write_once_with_parents,
+    write_atomic, write_atomic_with_mode, write_atomic_preserving,
+    write_once, write_once_with_parents,
     write_append_fsync, rename_atomic, fsync_dir,
 };
 ```
 
 - `write_atomic(path, bytes)` — same-dir tmp + fsync + rename + fsync parent
+- `write_atomic_with_mode(path, bytes, mode)` — as above, with an exact
+  file mode, immune to the umask (unix)
+- `write_atomic_preserving(path, bytes)` — as `write_atomic`, but keeps the
+  existing destination's mode (unix)
 - `write_once(path, bytes) -> bool` — refuses to overwrite
 - `write_once_with_parents(path, bytes) -> bool` — `mkdir -p` + `write_once`
 - `write_append_fsync(path, bytes)` — raw append + fsync (**primitive**)
 - `rename_atomic(src, dst)` — rename + fsync parent
 - `fsync_dir(path)` — fsync a directory inode
+
+## File modes
+
+`write_atomic` is drop-in-compatible with `fs::write` for **content**, but
+not for **modes**: it creates the tmp file with `File::create` semantics, so
+the file (and after the rename, the destination) gets mode `0o666 & !umask`.
+Two consequences worth knowing:
+
+- Overwriting an existing `0600` file atomically **replaces its mode** —
+  with the usual umask `022`, a secret file silently becomes world-readable
+  `0644`.
+- The umask can also make the file *tighter* than intended on a restrictive
+  umask, and a stale tmp file from a crashed run can leak its old mode.
+
+For anything that is not plainly public, reach for one of the two mode-aware
+variants (unix):
+
+- `write_atomic_with_mode(path, bytes, mode)` — the tmp file is created
+  `O_CREAT | O_EXCL` at the requested mode and `fchmod`ed through the same
+  fd before writing. The umask cannot shave bits off the request, and a
+  stale tmp is never reused (`O_EXCL` fails loudly). Use `0o600` for keys,
+  tokens, and secrets; `0o644` for configs and manifests you intend to be
+  readable.
+- `write_atomic_preserving(path, bytes)` — stats the destination first and,
+  if it exists, reuses its current mode for the replacement. This is the
+  "replace doesn't touch my permissions" expectation. If the destination is
+  missing, it behaves like `write_atomic`.
+
+Rule of thumb: `write_atomic` for ordinary files you just created,
+`write_atomic_with_mode` when the mode is a security property, and
+`write_atomic_preserving` when you are editing a file whose mode someone
+else owns.
 
 ## What it is not
 
@@ -55,9 +92,9 @@ by higher-level crates such as `datawal`.
 
 ## Status
 
-`v0.1.0` — useful, stable in surface, intentionally minimal. The six
-primitives above are unlikely to change shape; new primitives may be
-added later.
+`v0.1.0` — useful, stable in surface, intentionally minimal. The eight
+primitives above are unlikely to change shape; new primitives may be added
+later.
 
 ## License
 

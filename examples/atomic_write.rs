@@ -1,4 +1,6 @@
-//! Demonstrates the six primitives exposed by `safeatomic-rs`.
+//! Demonstrates the core primitives exposed by `safeatomic-rs`.
+//! For exact/preserving file modes see `write_atomic_with_mode` and
+//! `write_atomic_preserving` (unix).
 //!
 //! Run with:
 //!     cargo run --example atomic_write

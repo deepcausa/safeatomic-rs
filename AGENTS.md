@@ -37,10 +37,13 @@ note in `dev/decisions.md` (private).
    `Ok(true)` on creation, `Ok(false)` if the target already exists,
    `Err` only on I/O failure. Adding `force` / `overwrite` flags is
    out of scope; callers compose with `write_atomic` instead.
-4. **Public surface is six free functions, all in `lib.rs`.** No
+4. **Public surface is eight free functions, all in `lib.rs`.** No
    builder types, no trait objects, no async. Each function does one
    thing and returns `anyhow::Result<...>`. Growth happens via new
-   crates in the family, not by enlarging this one.
+   crates in the family, not by enlarging this one. The two
+   mode-aware variants (`write_atomic_with_mode`,
+   `write_atomic_preserving`) are unix-gated free functions in the
+   same mould — plain mode parameters, not a builder or flag soup.
 5. **MSRV is Rust 1.75.0.** Bumping it is a minor-version event.
    Track via `rust-version` in `Cargo.toml` and the CI matrix.
 
@@ -66,8 +69,8 @@ The crate prefers **failing loudly** over silent best-effort:
 ## Layout
 
 ```
-src/lib.rs                    # six pub fn, ~120 LOC of source
-tests/                        # (empty placeholder; integration tests pending — see dev/decisions.md)
+src/lib.rs                    # eight pub fn, ~230 LOC of source
+tests/write_modes.rs          # file-mode semantics (umask, preserving, stale tmp)
 examples/atomic_write.rs      # runnable demo
 .github/workflows/ci.yml      # rust matrix (stable + MSRV) + dry-run + release
 Cargo.toml                    # single-crate flat
